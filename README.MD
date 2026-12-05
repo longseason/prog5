@@ -17,6 +17,7 @@ For `test.c`, `Main.Main` writes the assembly to `test.s` and every
 intermediate stage (IR trees, canonical trees, instructions, register
 allocation) to `test.debug`.
 `tests/bubblesort_errors.c` is bubble sort with four type errors in it.
+`tests/demo.c` is the short program from the video.
 `sh tests/run/run.sh /classes/cs4351/cs4351_bau/pub/exceptions.s` runs all the tests and checks their output.
 `tests/runtime.s` is a small stand-in for the course's `exceptions.s` that we
 used for testing off of classes.

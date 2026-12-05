@@ -10,7 +10,6 @@
 	.globl __start
 	.globl main
 	.globl _print
-	.globl _printi
 	.globl _printc
 	.globl _flush
 	.globl _getchar
@@ -32,12 +31,6 @@ main:
 # void print(char *s): print a null-terminated string
 _print:
 	li $v0 4
-	syscall
-	j $ra
-
-# void printi(int i): print an integer
-_printi:
-	li $v0 1
 	syscall
 	j $ra
 

@@ -11,12 +11,13 @@ The register allocator comes from the chap11 binaries, so set
 
     make
     java Main.Main tests/bubblesort.c
-    spim -exception_file exceptions.s -file tests/bubblesort.s
+    spim -exception_file /classes/cs4351/cs4351_bau/pub/exceptions.s -file tests/bubblesort.s
 
-`Main.Main` writes the assembly to `test.s` and every intermediate stage (IR
-trees, canonical trees, instructions, register allocation) to `test.debug`.
+For `test.c`, `Main.Main` writes the assembly to `test.s` and every
+intermediate stage (IR trees, canonical trees, instructions, register
+allocation) to `test.debug`.
 `tests/bubblesort_errors.c` is bubble sort with four type errors in it.
-`sh tests/run/run.sh exceptions.s` runs all the tests and checks their output.
+`sh tests/run/run.sh /classes/cs4351/cs4351_bau/pub/exceptions.s` runs all the tests and checks their output.
 `tests/runtime.s` is a small stand-in for the course's `exceptions.s` that we
 used for testing off of classes.
 
@@ -44,6 +45,10 @@ used for testing off of classes.
 - **Frame:** we merged our frame with the provided chap11 one. `$ra` and the
   callee-saved registers are saved in the frame because the allocator can't
   spill. `Main` now calls `procEntryExit2`.
+- **Labels and runtime:** C functions are labeled `C_name` (`C_main`), since
+  `exceptions.s` already has a `main` and opcodes like `move` aren't legal
+  labels. `exceptions.s` has `print` but no `printi`, so `Main` adds a small
+  `_printi` to every `.s` file.
 
 ## What doesn't work
 - **No spilling.** The provided register allocator can't spill. We keep at

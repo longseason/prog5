@@ -91,6 +91,9 @@ class Main {
 	      emitProc(out, debug, (Translate.ProcFrag)f);
 	    else if (f instanceof Translate.DataFrag)
 	      out.println(((Translate.DataFrag)f).data);
+	  // the course's exceptions.s has print but not printi, so printi is
+	  // added to every program (syscall 1 prints the integer in $a0)
+	  out.println("\t.text\n_printi:\n\tli $v0 1\n\tsyscall\n\tj $ra");
 	  out.close();
 	  debug.close();
 	}

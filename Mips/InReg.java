@@ -10,4 +10,9 @@ class InReg extends Frame.Access {
   public String toString() {
     return temp.toString();
   }
+
+  // taken from skeleton code
+    public Tree.Exp exp(Tree.Exp fp) {
+    return new Tree.TEMP(temp);
+  }
 }

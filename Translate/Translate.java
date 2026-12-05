@@ -92,23 +92,52 @@ public class Translate {
   }
 
   public Exp SimpleVar(Access access, Level level) {
-    return Error();
+    Tree.Exp fp = TEMP(level.frame.FP());
+    for (Level l = level; l != access.home; l = l.parent)
+      fp = l.frame.formals.head.exp(fp);
+    return new Ex(access.acc.exp(fp));
   }
 
   public Exp FieldVar(Exp record, int index) {
-    return Error();
+    Label bad = frame.badPtr();
+    Label ok = new Label();
+    Temp r = new Temp();
+    index *= frame.wordSize();
+    return new Ex
+      (ESEQ(SEQ(MOVE(TEMP(r), record.unEx()),
+		SEQ(CJUMP(CJUMP.EQ, TEMP(r), CONST(0), bad, ok),
+		    LABEL(ok))),
+	    MEM(BINOP(BINOP.PLUS, TEMP(r), CONST(index)))));
   }
 
   public Exp SubscriptVar(Exp array, Exp index) {
-    return Error();
+    Label bad = frame.badSub();
+    Label check = new Label();
+    Label ok = new Label();
+    Temp a = new Temp();
+    Temp i = new Temp();
+    int size = frame.wordSize();
+    return new Ex
+      (ESEQ
+       (SEQ
+	(MOVE(TEMP(a), array.unEx()),
+	 SEQ(MOVE(TEMP(i), index.unEx()),
+	     SEQ(CJUMP(CJUMP.LT, TEMP(i), CONST(0), bad, check),
+		 SEQ(LABEL(check),
+		     SEQ(CJUMP(CJUMP.GT, TEMP(i),
+			       MEM(BINOP(BINOP.PLUS, TEMP(a), CONST(-size))),
+			       bad, ok),
+			 LABEL(ok)))))),
+	MEM(BINOP(BINOP.PLUS, TEMP(a),
+		  BINOP(BINOP.MUL, TEMP(i), CONST(size))))));
   }
 
   public Exp NilExp() {
-    return Error();
+    return new Ex(CONST(0));
   }
 
   public Exp IntExp(int value) {
-    return Error();
+    return new Ex(CONST(value));
   }
 
   private java.util.Hashtable strings = new java.util.Hashtable();
@@ -129,7 +158,11 @@ public class Translate {
     return frame.externalCall(f.toString(), ExpList(args));
   }
   private Tree.Exp CallExp(Level f, ExpList args, Level from) {
-    throw new Error("Translate.CallExp unimplemented");
+    Tree.Exp fp = TEMP(from.frame.FP());
+    if (f.parent != from)
+      for (Level l = from; l != f.parent; l = l.parent)
+	fp = l.frame.formals.head.exp(fp);
+    return CALL(NAME(f.frame.name), ExpList(fp, ExpList(args))) ;
   }
 
   public Exp FunExp(Symbol f, ExpList args, Level from) {
@@ -146,51 +179,144 @@ public class Translate {
   }
 
   public Exp OpExp(int op, Exp left, Exp right) {
-    return Error();
+    switch(op) {
+    case Absyn.OpExp.PLUS:
+      return new Ex(BINOP(BINOP.PLUS,  left.unEx(), right.unEx()));
+    case Absyn.OpExp.MINUS:
+      return new Ex(BINOP(BINOP.MINUS, left.unEx(), right.unEx()));
+    case Absyn.OpExp.MUL:
+      return new Ex(BINOP(BINOP.MUL,   left.unEx(), right.unEx()));
+    case Absyn.OpExp.DIV:
+      return new Ex(BINOP(BINOP.DIV,   left.unEx(), right.unEx()));
+    case Absyn.OpExp.LT:
+      return new RelCx(CJUMP.LT, left.unEx(), right.unEx());
+    case Absyn.OpExp.LE:
+      return new RelCx(CJUMP.LE, left.unEx(), right.unEx());
+    case Absyn.OpExp.GT:
+      return new RelCx(CJUMP.GT, left.unEx(), right.unEx());
+    case Absyn.OpExp.GE:
+      return new RelCx(CJUMP.GE, left.unEx(), right.unEx());
+    case Absyn.OpExp.EQ:
+      return new RelCx(CJUMP.EQ, left.unEx(), right.unEx());
+    case Absyn.OpExp.NE:
+      return new RelCx(CJUMP.NE, left.unEx(), right.unEx());
+    default:
+      throw new Error("Translate.OpExp");
+    }
   }
 
   public Exp StrOpExp(int op, Exp left, Exp right) {
-    return Error();
+    Tree.Exp cmp = frame.externalCall("strcmp",
+				      ExpList(left.unEx(),
+					      ExpList(right.unEx())));
+    switch(op) {
+    case Absyn.OpExp.GT:
+      return new RelCx(CJUMP.GT, cmp, CONST(0));
+    case Absyn.OpExp.LT:
+      return new RelCx(CJUMP.LT, cmp, CONST(0));
+    case Absyn.OpExp.GE:
+      return new RelCx(CJUMP.GE, cmp, CONST(0));
+    case Absyn.OpExp.LE:
+      return new RelCx(CJUMP.LE, cmp, CONST(0));
+    case Absyn.OpExp.EQ:
+      return new RelCx(CJUMP.EQ, cmp, CONST(0));
+    case Absyn.OpExp.NE:
+      return new RelCx(CJUMP.NE, cmp, CONST(0));
+    default:
+      throw new Error("Translate.StrOpExp");
+    }
   }
 
   public Exp RecordExp(ExpList init) {
-    return Error();
+    int size = 0;
+    for (ExpList exp = init; exp != null; exp = exp.tail)
+      ++size;
+    Temp r = new Temp();
+    return new Ex
+      (ESEQ(SEQ(MOVE(TEMP(r), frame.externalCall("allocRecord",
+						 ExpList(CONST(size)))),
+		initRecord(r, 0, init, frame.wordSize())),
+	    TEMP(r)));
+  }
+  private Tree.Stm initRecord(Temp r, int i, ExpList init, int wordSize) {
+    if (init == null)
+      return null;
+    return
+      SEQ(MOVE(MEM(BINOP(BINOP.PLUS, TEMP(r), CONST(i))), init.head.unEx()),
+	  initRecord(r, i + wordSize, init.tail, wordSize));
   }
 
   public Exp SeqExp(ExpList e) {
-    return Error();
+    if (e == null)
+      return new Nx(null);
+    Tree.Stm stm = null;
+    for (; e.tail != null; e = e.tail)
+      stm = SEQ(stm, e.head.unNx());
+    Tree.Exp result = e.head.unEx();
+    if (result == null)
+      return new Nx(SEQ(stm, e.head.unNx()));
+    return new Ex(ESEQ(stm, result));
   }
 
   public Exp AssignExp(Exp lhs, Exp rhs) {
-    return Error();
+    return new Nx(MOVE(lhs.unEx(), rhs.unEx()));
   }
 
   public Exp IfExp(Exp cc, Exp aa, Exp bb) {
-    return Error();
+    return new IfThenElseExp(cc, aa, bb);
   }
 
   public Exp WhileExp(Exp test, Exp body, Label done) {
-    return Error();
+    Label c = new Label();
+    Label b = new Label();
+    return new Nx(SEQ(SEQ(SEQ(LABEL(c), test.unCx(b, done)),
+			  SEQ(SEQ(LABEL(b), body.unNx()), JUMP(c))),
+		      LABEL(done)));
   }
 
   public Exp ForExp(Access i, Exp lo, Exp hi, Exp body, Label done) {
-    return Error();
+    Label b = new Label();
+    Label inc = new Label();
+    Temp limit = new Temp();
+    Temp home = i.home.frame.FP();
+    return new Nx
+      (SEQ
+       (SEQ
+	(SEQ(SEQ(MOVE(i.acc.exp(TEMP(home)), lo.unEx()),
+		 MOVE(TEMP(limit), hi.unEx())),
+	     CJUMP(CJUMP.LE, i.acc.exp(TEMP(home)), TEMP(limit), b, done)),
+	 SEQ(SEQ
+	     (SEQ(LABEL(b), body.unNx()),
+	      CJUMP(CJUMP.LT, i.acc.exp(TEMP(home)), TEMP(limit), inc, done)),
+	     SEQ(SEQ(LABEL(inc),
+		     MOVE(i.acc.exp(TEMP(home)),
+			  BINOP(BINOP.PLUS, i.acc.exp(TEMP(home)), CONST(1)))),
+		 JUMP(b)))),
+	LABEL(done)));
   }
 
   public Exp BreakExp(Label done) {
-    return Error();
+    return new Nx(JUMP(done));
   }
 
   public Exp LetExp(ExpList lets, Exp body) {
-    return Error();
+    Tree.Stm stm = null;
+    for (ExpList e = lets; e != null; e = e.tail)
+      stm = SEQ(stm, e.head.unNx());
+    Tree.Exp result = body.unEx();
+    if (result == null)
+      return new Nx(SEQ(stm, body.unNx()));
+    return new Ex(ESEQ(stm, result));
   }
 
   public Exp ArrayExp(Exp size, Exp init) {
-    return Error();
+    return new Ex
+      (frame.externalCall("initArray",
+			  ExpList(size.unEx(), ExpList(init.unEx()))));
   }
 
   public Exp VarDec(Access a, Exp init) {
-    return Error();
+    return new Nx(MOVE(a.acc.exp(TEMP(a.home.frame.FP())), init.unEx()));
   }
 
   public Exp TypeDec() {

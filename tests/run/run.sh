@@ -11,7 +11,7 @@ for c in tests/run/*.c tests/bubblesort.c tests/demo.c; do
   base=${c%.c}
   java Main.Main $c || { echo "FAIL (compile) $c"; fail=$((fail+1)); continue; }
   timeout 10 spim -exception_file $RUNTIME -file $base.s 2>&1 | sed '1,/^Loaded:/d' |
-    grep -v "^spim: (parser) Label is defined for the second time on line [0-9]* of file [^ ]*$" > $base.out
+    grep -av "^spim: (parser) Label is defined for the second time on line [0-9]* of file" > $base.out
   if [ ! -f $base.expected ] || cmp -s $base.out $base.expected; then
     echo "ok   $c"; pass=$((pass+1))
   else

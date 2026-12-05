@@ -15,7 +15,14 @@ public class Semant {
     this(new Env(err));
     this.frame = frame;
   }
+  // third constsructor for the intermediate code
+  public Semant(Translate.Translate t, ErrorMsg.ErrorMsg err) {
+    this(new Env(err));
+    translate = t;
+    frame = t.frame;
+  }
 
+  Translate.Translate translate;
   // ---- activation records ----
   Frame.Frame frame;
   Translate.Level root;      // parent of every function level
@@ -70,7 +77,7 @@ public class Semant {
         || d instanceof Absyn.EnumDec;
   }
 
-  public void transProg(Absyn.DecList decs) {
+  public Translate.Frag transProg(Absyn.DecList decs) {
     // find the variables that escape before anything is allocated
     new FindEscape.FindEscape(decs);
 
@@ -104,6 +111,7 @@ public class Semant {
     for (Absyn.DecList d = decs; d != null; d = d.tail)
       if (!isTypeDec(d.head) && !(d.head instanceof Absyn.FunProtoDec))
         transDec(d.head);
+      return translate == null ? null : translate.getResult();
   }
 
   private void error(int pos, String msg) {
@@ -878,4 +886,3 @@ public class Semant {
     return null;
   } 
 }
-

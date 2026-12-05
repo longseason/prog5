@@ -7,7 +7,7 @@
 # time" line for the runtime's own main, so that line is ignored.
 RUNTIME=${1:-tests/runtime.s}
 pass=0; fail=0
-for c in tests/run/*.c tests/bubblesort.c; do
+for c in tests/run/*.c tests/bubblesort.c tests/demo.c; do
   base=${c%.c}
   java Main.Main $c || { echo "FAIL (compile) $c"; fail=$((fail+1)); continue; }
   timeout 10 spim -exception_file $RUNTIME -file $base.s 2>&1 | sed '1,/^Loaded:/d' |

@@ -11,7 +11,7 @@ public class MOVE extends Stm {
   }
   public Stm build(ExpList kids) {
         if (dst instanceof MEM)
-	   return new MOVE(new MEM(kids.head), kids.tail.head);
+	   return new MOVE(new MEM(kids.head, ((MEM)dst).size), kids.tail.head);
 	else return new MOVE(dst, kids.head);
   }
 }

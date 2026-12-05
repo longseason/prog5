@@ -7,8 +7,7 @@ class InFrame extends Frame.Access {
   }
 
   public String toString() {
-    Integer offset = new Integer(this.offset);
-    return offset.toString();
+    return Integer.toString(offset);
   }
 
     // taken from skeleton code

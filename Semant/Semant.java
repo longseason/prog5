@@ -1,19 +1,19 @@
 package Semant;
 import Translate.Exp;
 import Types.Type;
+import Temp.Label;
 
 public class Semant {
   Env env;
   public Semant(ErrorMsg.ErrorMsg err) {
-    this(new Env(err));
+    this(new Translate.Translate(new Mips.MipsFrame()), err);
   }
   Semant(Env e) {
     env = e;
   }
   // second semant constructor, the frame is used for activation records
   public Semant(Frame.Frame frame, ErrorMsg.ErrorMsg err) {
-    this(new Env(err));
-    this.frame = frame;
+    this(new Translate.Translate(frame), err);
   }
   // third constsructor for the intermediate code
   public Semant(Translate.Translate t, ErrorMsg.ErrorMsg err) {
@@ -58,10 +58,110 @@ public class Semant {
     return 1;
   }
 
+  // ---- sizes for code generation ----
+
+  // bytes read or written when accessing a scalar of this type:
+  // a char is one byte, everything else is a word
+  private int memSize(Type t) {
+    return t.actual() instanceof Types.CHAR ? 1 : frame.wordSize();
+  }
+
+  // size of a value of this type in bytes (sizeof, and the distance between
+  // array elements). chars are packed in arrays, so that strings work.
+  private int bytes(Type t) {
+    Type a = t.actual();
+    if (a instanceof Types.CHAR)
+      return 1;
+    if (a instanceof Types.ARRAY) {
+      Types.ARRAY arr = (Types.ARRAY) a;
+      return arr.size <= 0 ? frame.wordSize() : arr.size * bytes(arr.element);
+    }
+    return words(a) * frame.wordSize();
+  }
+
+  // byte offset of a member: struct members follow each other a word at a
+  // time (words() above), union members all start at 0
+  private int fieldOffset(Types.STRUCT st, Symbol.Symbol field) {
+    if (st.isUnion)
+      return 0;
+    int offset = 0;
+    for (Types.RECORD f = st.fields; f != null; f = f.tail) {
+      if (f.fieldName == field)
+        return offset;
+      offset += words(f.fieldType) * frame.wordSize();
+    }
+    return 0;
+  }
+
+  // value of a constant expression (enum values, array sizes), or null if
+  // the expression is not a constant
+  private Integer constValue(Absyn.Exp e) {
+    if (e instanceof Absyn.IntExp)
+      return (int) ((Absyn.IntExp) e).value;
+    if (e instanceof Absyn.CharExp) {
+      String s = ((Absyn.CharExp) e).value;
+      return s.length() == 0 ? 0 : (int) s.charAt(0);
+    }
+    if (e instanceof Absyn.ParenExp)
+      return constValue(((Absyn.ParenExp) e).exp);
+    if (e instanceof Absyn.IdExp) {
+      Object x = env.venv.get(((Absyn.IdExp) e).name);
+      if (x instanceof VarEntry)
+        return ((VarEntry) x).constant;
+      return null;
+    }
+    if (e instanceof Absyn.UnOpExp) {
+      Absyn.UnOpExp u = (Absyn.UnOpExp) e;
+      Integer v = constValue(u.exp);
+      if (v == null) return null;
+      switch (u.operator) {
+      case Absyn.UnOpExp.NEG: return -v;
+      case Absyn.UnOpExp.POS: return v;
+      case Absyn.UnOpExp.BITNOT: return ~v;
+      case Absyn.UnOpExp.NOT: return v == 0 ? 1 : 0;
+      default: return null;
+      }
+    }
+    if (e instanceof Absyn.BinOpExp) {
+      Absyn.BinOpExp b = (Absyn.BinOpExp) e;
+      Integer l = constValue(b.left), r = constValue(b.right);
+      if (l == null || r == null) return null;
+      switch (b.operator) {
+      case Absyn.BinOpExp.MUL: return l * r;
+      case Absyn.BinOpExp.DIV: return r == 0 ? null : l / r;
+      case Absyn.BinOpExp.MOD: return r == 0 ? null : l % r;
+      case Absyn.BinOpExp.PLUS: return l + r;
+      case Absyn.BinOpExp.MINUS: return l - r;
+      case Absyn.BinOpExp.SHL: return l << r;
+      case Absyn.BinOpExp.SHR: return l >> r;
+      case Absyn.BinOpExp.BITAND: return l & r;
+      case Absyn.BinOpExp.BITXOR: return l ^ r;
+      case Absyn.BinOpExp.BITOR: return l | r;
+      default: return null;
+      }
+    }
+    return null;
+  }
+
+  // The register allocator we use (from the Tiger binaries) cannot spill,
+  // so only the first few variables of a function are kept in registers;
+  // the rest go in the frame. That leaves registers for the temporaries of
+  // expressions and for the parameters.
+  static final int MAX_REGISTER_VARIABLES = 12;
+  int registerVariables = 0;
+
   // allocate a variable in the current level (null if we have no frame)
-  private Translate.Access alloc(boolean escape, Type t) {
+  private Translate.Access alloc(boolean escape, Type t, Symbol.Symbol name) {
     if (level == null)
       return null;
+    if (level == globals)                // globals live in static storage
+      return translate.allocGlobal(globals, name, words(t));
+    if (!escape) {
+      if (registerVariables >= MAX_REGISTER_VARIABLES)
+        escape = true;
+      else
+        registerVariables++;
+    }
     return level.allocLocal(escape, words(t));
   }
 
@@ -95,7 +195,8 @@ public class Semant {
       if (isTypeDec(d.head))
         transDec(d.head);
 
-    // 2. function headers
+    // 2. function headers. Each function gets its level here, so that a
+    //    call that comes before the definition already knows its label.
     for (Absyn.DecList d = decs; d != null; d = d.tail) {
       if (d.head instanceof Absyn.FunProtoDec) {
         transDec(d.head);
@@ -103,15 +204,33 @@ public class Semant {
         Absyn.FunDec f = (Absyn.FunDec) d.head;
         FunEntry entry = new FunEntry(transParams(f.params), transTy(f.type));
         entry.varargs = hasEllipsis(f.params);
+        if (root != null)
+          entry.level = new Translate.Level(root, f.name, escapes(f.params));
+        f.entry = entry;
         env.venv.put(f.name, entry);
       }
     }
 
-    // 3. variables and function bodies
+    // 3. variables and function bodies. The initializers of global
+    //    variables are collected and run by tigermain before main.
+    Exp globalInits = translate.NoOp();
     for (Absyn.DecList d = decs; d != null; d = d.tail)
-      if (!isTypeDec(d.head) && !(d.head instanceof Absyn.FunProtoDec))
-        transDec(d.head);
-      return translate == null ? null : translate.getResult();
+      if (!isTypeDec(d.head) && !(d.head instanceof Absyn.FunProtoDec)) {
+        Exp init = transDec(d.head);
+        if (init != null)
+          globalInits = translate.Seq(globalInits, init);
+      }
+
+    // the runtime starts the program at tigermain, which calls main
+    if (root != null) {
+      Translate.Level entry =
+        new Translate.Level(root, Symbol.Symbol.symbol("tigermain"), null);
+      Object m = env.venv.get(Symbol.Symbol.symbol("main"));
+      Translate.Level main =
+        m instanceof FunEntry ? ((FunEntry) m).level : null;
+      translate.mainEntry(entry, globalInits, main);
+    }
+    return translate == null ? null : translate.getResult();
   }
 
   private void error(int pos, String msg) {
@@ -124,7 +243,7 @@ public class Semant {
   // replace STRING and NIL with CHAR
   static final Types.CHAR   CHAR   = new Types.CHAR();
 
-  // return type of the current function being checked 
+  // return type of the current function being checked
   Type returnType = VOID;
 
   // how many loops we are inside of, for break and continue
@@ -132,6 +251,25 @@ public class Semant {
   // labels defined in the current function, and the gotos that still need checking
   java.util.HashSet<Symbol.Symbol> labels = new java.util.HashSet<Symbol.Symbol>();
   java.util.ArrayList<Absyn.GotoStatement> gotos = new java.util.ArrayList<Absyn.GotoStatement>();
+
+  // ---- labels for the intermediate code ----
+  // where break and continue jump to, innermost loop on top
+  java.util.Stack<Label> breakLabels = new java.util.Stack<Label>();
+  java.util.Stack<Label> continueLabels = new java.util.Stack<Label>();
+  // the code label for each C label in the current function
+  java.util.HashMap<Symbol.Symbol, Label> codeLabels =
+    new java.util.HashMap<Symbol.Symbol, Label>();
+  // the end of the current function, where return jumps to
+  Label returnLabel;
+
+  private Label codeLabel(Symbol.Symbol name) {
+    Label l = codeLabels.get(name);
+    if (l == null) {
+      l = new Label();
+      codeLabels.put(name, l);
+    }
+    return l;
+  }
 
   private Exp checkInt(ExpTy et, int pos) {
     if (!INT.coerceTo(et.ty))
@@ -144,7 +282,7 @@ public class Semant {
       Symbol.Symbol name = ((Absyn.NameType)t).name;
       String s = name.toString();
 
-      // map onto shared objects 
+      // map onto shared objects
       if (s.equals("int") || s.equals("short") || s.equals("long")) {
         return INT;
       }
@@ -176,8 +314,10 @@ public class Semant {
       Absyn.ArrayType a = (Absyn.ArrayType) t;
       Type element = transTy(a.base);
       int size = -1;
-      if (a.size instanceof Absyn.IntExp)
-        size = (int) ((Absyn.IntExp) a.size).value;
+      // the size may be any constant expression, e.g. int[N * 2]
+      Integer n = a.size == null ? null : constValue(a.size);
+      if (n != null)
+        size = n;
       return new Types.ARRAY(element, size);
     }
 
@@ -186,7 +326,7 @@ public class Semant {
 
 
   ExpTy transExp(Absyn.Exp e) {
-    // explicitly used ai here to deal with the reptitive pattern 
+    // explicitly used ai here to deal with the reptitive pattern
     if (e == null)
       return new ExpTy(null, VOID);
     else if (e instanceof Absyn.OpExp)
@@ -260,23 +400,39 @@ public class Semant {
     return e == null ? fallback : e.pos;
   }
 
+  // the intermediate code of an expression, or a harmless 0 if there is none
+  // (the expression had an error, or is a void call used as a value)
+  private Exp code(ExpTy et) {
+    return et.exp == null ? translate.Error() : et.exp;
+  }
+
   // ---- expressions ----
 
   ExpTy transExp(Absyn.IdExp e) {
     Object x = env.venv.get(e.name);
-    if (x instanceof VarEntry)
-      return new ExpTy(null, ((VarEntry) x).ty);
+    if (x instanceof VarEntry) {
+      VarEntry v = (VarEntry) x;
+      if (v.constant != null)            // an enum constant
+        return new ExpTy(translate.IntExp(v.constant), v.ty);
+      if (v.access == null)
+        return new ExpTy(translate.Error(), v.ty);
+      // an array or struct evaluates to its address; a struct parameter
+      // already holds the address of the caller's struct
+      boolean aggregate = isAggregate(v.ty) && !v.isParam;
+      return new ExpTy(translate.SimpleVar(v.access, memSize(v.ty), aggregate), v.ty);
+    }
     if (x instanceof FunEntry)
       error(e.pos, e.name + " is a function, not a variable");
     else
       error(e.pos, "undefined variable " + e.name);
-    return new ExpTy(null, INT);
+    return new ExpTy(translate.Error(), INT);
   }
 
   ExpTy transExp(Absyn.BinOpExp e) {
     ExpTy left = transExp(e.left);
     ExpTy right = transExp(e.right);
     int lpos = pos(e.left, e.pos), rpos = pos(e.right, e.pos);
+    Exp l = code(left), r = code(right);
 
     switch (e.operator) {
     // arithmetic, shifts and bitwise: numbers only
@@ -286,7 +442,7 @@ public class Semant {
     case Absyn.BinOpExp.BITAND: case Absyn.BinOpExp.BITXOR: case Absyn.BinOpExp.BITOR:
       checkNumber(left, lpos, "arithmetic operator");
       checkNumber(right, rpos, "arithmetic operator");
-      return new ExpTy(null, INT);
+      return new ExpTy(translate.BinOp(binop(e.operator), l, r), INT);
 
     // comparisons: both sides must be the same kind of thing, so 'a' < 100 fails
     case Absyn.BinOpExp.LT: case Absyn.BinOpExp.GT: case Absyn.BinOpExp.LE:
@@ -295,16 +451,47 @@ public class Semant {
         error(e.pos, "comparison requires numbers, chars, or pointers");
       else if (!left.ty.coerceTo(right.ty) && !right.ty.coerceTo(left.ty))
         error(e.pos, "comparison of incompatible types");
-      return new ExpTy(null, INT);
+      return new ExpTy(translate.RelOp(relop(e.operator), l, r), INT);
 
     // && and ||
     case Absyn.BinOpExp.AND: case Absyn.BinOpExp.OR:
       checkScalar(left, lpos, "logical operator");
       checkScalar(right, rpos, "logical operator");
-      return new ExpTy(null, INT);
+      if (e.operator == Absyn.BinOpExp.AND)
+        return new ExpTy(translate.And(l, r), INT);
+      return new ExpTy(translate.Or(l, r), INT);
 
     default:
       throw new Error("Semant.transExp: unknown binary operator");
+    }
+  }
+
+  // C operator -> intermediate code operator
+  private static int binop(int op) {
+    switch (op) {
+    case Absyn.BinOpExp.MUL:    return Tree.BINOP.MUL;
+    case Absyn.BinOpExp.DIV:    return Tree.BINOP.DIV;
+    case Absyn.BinOpExp.MOD:    return Tree.BINOP.MOD;
+    case Absyn.BinOpExp.PLUS:   return Tree.BINOP.PLUS;
+    case Absyn.BinOpExp.MINUS:  return Tree.BINOP.MINUS;
+    case Absyn.BinOpExp.SHL:    return Tree.BINOP.LSHIFT;
+    case Absyn.BinOpExp.SHR:    return Tree.BINOP.ARSHIFT;   // int is signed
+    case Absyn.BinOpExp.BITAND: return Tree.BINOP.AND;
+    case Absyn.BinOpExp.BITXOR: return Tree.BINOP.XOR;
+    case Absyn.BinOpExp.BITOR:  return Tree.BINOP.OR;
+    default: throw new Error("Semant.binop");
+    }
+  }
+
+  private static int relop(int op) {
+    switch (op) {
+    case Absyn.BinOpExp.LT: return Tree.CJUMP.LT;
+    case Absyn.BinOpExp.GT: return Tree.CJUMP.GT;
+    case Absyn.BinOpExp.LE: return Tree.CJUMP.LE;
+    case Absyn.BinOpExp.GE: return Tree.CJUMP.GE;
+    case Absyn.BinOpExp.EQ: return Tree.CJUMP.EQ;
+    case Absyn.BinOpExp.NE: return Tree.CJUMP.NE;
+    default: throw new Error("Semant.relop");
     }
   }
 
@@ -312,42 +499,73 @@ public class Semant {
     ExpTy et = transExp(e.exp);
     int p = pos(e.exp, e.pos);
     Type a = et.ty.actual();
+    Exp x = code(et);
 
     switch (e.operator) {
     case Absyn.UnOpExp.NEG: case Absyn.UnOpExp.POS: case Absyn.UnOpExp.BITNOT:
       checkNumber(et, p, "unary operator");
-      return new ExpTy(null, INT);
+      if (e.operator == Absyn.UnOpExp.NEG)
+        return new ExpTy(translate.Neg(x), INT);
+      if (e.operator == Absyn.UnOpExp.BITNOT)
+        return new ExpTy(translate.BitNot(x), INT);
+      return new ExpTy(x, INT);
 
     case Absyn.UnOpExp.NOT:
       checkScalar(et, p, "operator !");
-      return new ExpTy(null, INT);
+      return new ExpTy(translate.Not(x), INT);
 
     case Absyn.UnOpExp.DEREF:
       if (a instanceof Types.POINTER) {
         Type elem = ((Types.POINTER) a).element;
         if (elem.actual() instanceof Types.VOID)
           error(e.pos, "cannot dereference a void pointer");
-        return new ExpTy(null, elem);
+        return new ExpTy(translate.Deref(x, memSize(elem), isAggregate(elem)), elem);
       }
-      if (a instanceof Types.ARRAY)
-        return new ExpTy(null, ((Types.ARRAY) a).element);
+      if (a instanceof Types.ARRAY) {
+        Type elem = ((Types.ARRAY) a).element;
+        return new ExpTy(translate.Deref(x, memSize(elem), isAggregate(elem)), elem);
+      }
       error(e.pos, "cannot dereference a non-pointer");
-      return new ExpTy(null, INT);
+      return new ExpTy(translate.Error(), INT);
 
     case Absyn.UnOpExp.ADDR:
       if (!isLvalue(e.exp))
         error(e.pos, "operator & requires a variable");
-      return new ExpTy(null, new Types.POINTER(et.ty));
+      // an array or struct is already represented by its address
+      if (isAggregate(et.ty))
+        return new ExpTy(x, new Types.POINTER(et.ty));
+      return new ExpTy(translate.AddressOf(x), new Types.POINTER(et.ty));
 
     case Absyn.UnOpExp.PREINC: case Absyn.UnOpExp.PREDEC:
     case Absyn.UnOpExp.POSTINC: case Absyn.UnOpExp.POSTDEC:
       if (!isLvalue(e.exp))
         error(e.pos, "++/-- requires a variable");
       checkNumber(et, p, "++/--");
-      return new ExpTy(null, INT);
+      boolean inc = e.operator == Absyn.UnOpExp.PREINC
+                 || e.operator == Absyn.UnOpExp.POSTINC;
+      boolean post = e.operator == Absyn.UnOpExp.POSTINC
+                  || e.operator == Absyn.UnOpExp.POSTDEC;
+      return new ExpTy(translate.IncDec(x, inc ? 1 : -1, post), INT);
 
     default:
       throw new Error("Semant.transExp: unknown unary operator");
+    }
+  }
+
+  // compound assignment operator -> intermediate code operator
+  private static int assignop(int op) {
+    switch (op) {
+    case Absyn.AssignExp.MUL:   return Tree.BINOP.MUL;
+    case Absyn.AssignExp.DIV:   return Tree.BINOP.DIV;
+    case Absyn.AssignExp.MOD:   return Tree.BINOP.MOD;
+    case Absyn.AssignExp.PLUS:  return Tree.BINOP.PLUS;
+    case Absyn.AssignExp.MINUS: return Tree.BINOP.MINUS;
+    case Absyn.AssignExp.SHL:   return Tree.BINOP.LSHIFT;
+    case Absyn.AssignExp.SHR:   return Tree.BINOP.ARSHIFT;
+    case Absyn.AssignExp.AND:   return Tree.BINOP.AND;
+    case Absyn.AssignExp.XOR:   return Tree.BINOP.XOR;
+    case Absyn.AssignExp.OR:    return Tree.BINOP.OR;
+    default: throw new Error("Semant.assignop");
     }
   }
 
@@ -363,12 +581,18 @@ public class Semant {
         error(e.pos, "cannot assign to an array");
       else if (!right.ty.coerceTo(left.ty))
         error(pos(e.right, e.pos), "assigned value does not match the type of the left side");
+      // a struct is copied a word at a time
+      if (left.ty.actual() instanceof Types.STRUCT)
+        return new ExpTy(translate.StructCopy(code(left), code(right),
+                                              words(left.ty)), left.ty);
+      return new ExpTy(translate.Assign(code(left), code(right)), left.ty);
     } else {
       // +=, -=, <<= ... are math, so both sides must be numbers
       checkNumber(left, e.pos, "compound assignment");
       checkNumber(right, pos(e.right, e.pos), "compound assignment");
+      return new ExpTy(translate.AssignOp(assignop(e.operator), code(left),
+                                          code(right), 1), left.ty);
     }
-    return new ExpTy(null, left.ty);
   }
 
   ExpTy transExp(Absyn.CondExp e) {
@@ -377,17 +601,19 @@ public class Semant {
     ExpTy b = transExp(e.elseExp);
 
     checkScalar(test, pos(e.test, e.pos), "condition of ?:");
+    Exp c = translate.CondExp(code(test), code(a), code(b));
     if (b.ty.coerceTo(a.ty))
-      return new ExpTy(null, a.ty);
+      return new ExpTy(c, a.ty);
     if (a.ty.coerceTo(b.ty))
-      return new ExpTy(null, b.ty);
+      return new ExpTy(c, b.ty);
     error(e.pos, "branches of ?: have different types");
-    return new ExpTy(null, a.ty);
+    return new ExpTy(c, a.ty);
   }
 
   ExpTy transExp(Absyn.CommaExp e) {
-    transExp(e.left);
-    return transExp(e.right);
+    ExpTy left = transExp(e.left);
+    ExpTy right = transExp(e.right);
+    return new ExpTy(translate.CommaExp(code(left), code(right)), right.ty);
   }
 
   ExpTy transExp(Absyn.CallExp e) {
@@ -397,15 +623,18 @@ public class Semant {
       // still type check the arguments
       for (Absyn.ExpList a = e.args; a != null; a = a.tail)
         transExp(a.head);
-      return new ExpTy(null, INT);
+      return new ExpTy(translate.Error(), INT);
     }
 
     FunEntry f = (FunEntry) x;
     Types.RECORD formal = f.formals;
     Absyn.ExpList arg = e.args;
     int n = 1;
+    // the arguments' code, in order
+    java.util.ArrayList<Exp> args = new java.util.ArrayList<Exp>();
     while (formal != null && arg != null) {
       ExpTy et = transExp(arg.head);
+      args.add(code(et));
       // an array parameter is really a pointer to its elements
       Type want = formal.fieldType;
       if (want.actual() instanceof Types.ARRAY)
@@ -423,9 +652,17 @@ public class Semant {
       if (!f.varargs)
         error(e.pos, "too many arguments in call to " + e.func);
       for (; arg != null; arg = arg.tail)
-        transExp(arg.head);
+        args.add(code(transExp(arg.head)));
     }
-    return new ExpTy(null, f.result);
+
+    Translate.ExpList list = null;
+    for (int i = args.size() - 1; i >= 0; i--)
+      list = new Translate.ExpList(args.get(i), list);
+    // a function defined in this program is called by its label; one that
+    // is only declared is a runtime library function
+    Exp call = f.level != null ? translate.CallExp(f.level, list)
+                               : translate.ExternalCall(e.func, list);
+    return new ExpTy(call, f.result);
   }
 
   ExpTy transExp(Absyn.SubscriptExp e) {
@@ -434,12 +671,17 @@ public class Semant {
     checkNumber(index, pos(e.index, e.pos), "array index");
 
     Type a = array.ty.actual();
+    Type elem = null;
     if (a instanceof Types.ARRAY)
-      return new ExpTy(null, ((Types.ARRAY) a).element);
-    if (a instanceof Types.POINTER)
-      return new ExpTy(null, ((Types.POINTER) a).element);
+      elem = ((Types.ARRAY) a).element;
+    else if (a instanceof Types.POINTER)
+      elem = ((Types.POINTER) a).element;
+    if (elem != null)
+      return new ExpTy(translate.SubscriptExp(code(array), code(index),
+                                              bytes(elem), memSize(elem),
+                                              isAggregate(elem)), elem);
     error(e.pos, "subscripted value is not an array or pointer");
-    return new ExpTy(null, INT);
+    return new ExpTy(translate.Error(), INT);
   }
 
   ExpTy transExp(Absyn.MemberExp e) {
@@ -449,49 +691,55 @@ public class Semant {
     if (e.arrow) {
       if (!(t instanceof Types.POINTER)) {
         error(e.pos, "-> requires a pointer to a struct or union");
-        return new ExpTy(null, INT);
+        return new ExpTy(translate.Error(), INT);
       }
       t = ((Types.POINTER) t).element.actual();
     }
     if (!(t instanceof Types.STRUCT)) {
       error(e.pos, (e.arrow ? "->" : ".") + " requires a struct or union");
-      return new ExpTy(null, INT);
+      return new ExpTy(translate.Error(), INT);
     }
 
-    for (Types.RECORD f = ((Types.STRUCT) t).fields; f != null; f = f.tail)
+    // either way the record's code is the struct's address: s is an
+    // aggregate, and p is a pointer
+    Types.STRUCT st = (Types.STRUCT) t;
+    for (Types.RECORD f = st.fields; f != null; f = f.tail)
       if (f.fieldName == e.field)
-        return new ExpTy(null, f.fieldType);
-    error(e.pos, "no member named " + e.field + " in " + ((Types.STRUCT) t).name);
-    return new ExpTy(null, INT);
+        return new ExpTy(translate.MemberExp(code(record), fieldOffset(st, f.fieldName),
+                                             memSize(f.fieldType),
+                                             isAggregate(f.fieldType)),
+                         f.fieldType);
+    error(e.pos, "no member named " + e.field + " in " + st.name);
+    return new ExpTy(translate.Error(), INT);
   }
 
   // the grammar does not produce casts or sizeof exp, but the Absyn nodes exist
   ExpTy transExp(Absyn.CastExp e) {
-    transExp(e.exp);
-    return new ExpTy(null, transTy(e.type));
+    ExpTy et = transExp(e.exp);
+    return new ExpTy(code(et), transTy(e.type));
   }
 
   ExpTy transExp(Absyn.SizeofExp e) {
-    transExp(e.exp);
-    return new ExpTy(null, INT);
+    ExpTy et = transExp(e.exp);
+    return new ExpTy(translate.IntExp(bytes(et.ty)), INT);
   }
 
   ExpTy transExp(Absyn.SizeofTypeExp e) {
-    transTy(e.type);
-    return new ExpTy(null, INT);
+    Type t = transTy(e.type);
+    return new ExpTy(translate.IntExp(bytes(t)), INT);
   }
 
   // the following three methods are for literals, numbers = int, characters = char, strings = pointer to char
   ExpTy transExp(Absyn.IntExp e) {
-    return new ExpTy(null, INT);
+    return new ExpTy(translate.IntExp((int) e.value), INT);
   }
 
   ExpTy transExp(Absyn.CharExp e) {
-    return new ExpTy(null, CHAR);
+    return new ExpTy(translate.IntExp(constValue(e)), CHAR);
   }
 
   ExpTy transExp(Absyn.StringExp e) {
-    return new ExpTy(null, new Types.POINTER(CHAR));
+    return new ExpTy(translate.StringExp(e.value), new Types.POINTER(CHAR));
   }
 
 
@@ -503,7 +751,7 @@ public class Semant {
     case Absyn.OpExp.PLUS:
       checkInt(left, e.left.pos);
       checkInt(right, e.right.pos);
-      return new ExpTy(null, INT);
+      return new ExpTy(translate.Error(), INT);
     default:
       throw new Error("unknown operator");
     }
@@ -518,130 +766,166 @@ public class Semant {
     ExpTy body = transExp(e.body);
     env.venv.endScope();
     env.tenv.endScope();
-    return new ExpTy(null, body.ty);
+    return new ExpTy(translate.Error(), body.ty);
   }
 
   // ---- statements ----
-  // statements have no type, so these return nothing
+  // statements have no type; they return their intermediate code
 
-  void transStm(Absyn.Statement s) {
+  Exp transStm(Absyn.Statement s) {
     if (s == null)                       // left behind by a syntax error
-      return;
+      return translate.NoOp();
     else if (s instanceof Absyn.CompoundStatement)
-      transStm((Absyn.CompoundStatement)s);
+      return transStm((Absyn.CompoundStatement)s);
     else if (s instanceof Absyn.ExpStatement)
-      transStm((Absyn.ExpStatement)s);
+      return transStm((Absyn.ExpStatement)s);
     else if (s instanceof Absyn.IfElseStatement)
-      transStm((Absyn.IfElseStatement)s);
+      return transStm((Absyn.IfElseStatement)s);
     else if (s instanceof Absyn.WhileStatement)
-      transStm((Absyn.WhileStatement)s);
+      return transStm((Absyn.WhileStatement)s);
     else if (s instanceof Absyn.DoWhileStatement)
-      transStm((Absyn.DoWhileStatement)s);
+      return transStm((Absyn.DoWhileStatement)s);
     else if (s instanceof Absyn.ForStatement)
-      transStm((Absyn.ForStatement)s);
+      return transStm((Absyn.ForStatement)s);
     else if (s instanceof Absyn.ReturnStatement)
-      transStm((Absyn.ReturnStatement)s);
+      return transStm((Absyn.ReturnStatement)s);
     else if (s instanceof Absyn.BreakStatement)
-      transStm((Absyn.BreakStatement)s);
+      return transStm((Absyn.BreakStatement)s);
     else if (s instanceof Absyn.ContinueStatement)
-      transStm((Absyn.ContinueStatement)s);
+      return transStm((Absyn.ContinueStatement)s);
     else if (s instanceof Absyn.GotoStatement)
-      transStm((Absyn.GotoStatement)s);
+      return transStm((Absyn.GotoStatement)s);
     else if (s instanceof Absyn.LabeledStatement)
-      transStm((Absyn.LabeledStatement)s);
+      return transStm((Absyn.LabeledStatement)s);
     else throw new Error("Semant.transStm");
   }
 
   // { declarations statements } gets its own scope
-  void transStm(Absyn.CompoundStatement s) {
+  Exp transStm(Absyn.CompoundStatement s) {
     env.venv.beginScope();
     env.tenv.beginScope();
+    Exp code = translate.NoOp();
     for (Absyn.DecList d = s.decs; d != null; d = d.tail)
-      transDec(d.head);
+      code = translate.Seq(code, transDec(d.head));
     for (Absyn.StatementList l = s.stms; l != null; l = l.tail)
-      transStm(l.head);
+      code = translate.Seq(code, transStm(l.head));
     env.venv.endScope();
     env.tenv.endScope();
+    return code;
   }
 
   // nothing to check here other than the expression itself ( ; has no expression)
-  void transStm(Absyn.ExpStatement s) {
-    transExp(s.exp);
+  Exp transStm(Absyn.ExpStatement s) {
+    ExpTy et = transExp(s.exp);
+    return translate.ExpStm(et.exp);
   }
 
   // the test of an if or a loop must be something that can be true or false
-  private void checkTest(Absyn.Exp test, int pos, String what) {
+  private Exp checkTest(Absyn.Exp test, int pos, String what) {
     ExpTy et = transExp(test);
     checkScalar(et, pos(test, pos), "condition of " + what);
+    return code(et);
   }
 
-  void transStm(Absyn.IfElseStatement s) {
-    checkTest(s.test, s.pos, "if");
-    transStm(s.thenClause);
-    transStm(s.elseClause);
+  Exp transStm(Absyn.IfElseStatement s) {
+    Exp test = checkTest(s.test, s.pos, "if");
+    Exp thenStm = transStm(s.thenClause);
+    Exp elseStm = s.elseClause == null ? null : transStm(s.elseClause);
+    return translate.IfStm(test, thenStm, elseStm);
   }
 
-  void transStm(Absyn.WhileStatement s) {
-    checkTest(s.test, s.pos, "while");
+  Exp transStm(Absyn.WhileStatement s) {
+    Exp test = checkTest(s.test, s.pos, "while");
+    Label cont = new Label(), done = new Label();
     loopDepth++;
-    transStm(s.body);
+    breakLabels.push(done);
+    continueLabels.push(cont);
+    Exp body = transStm(s.body);
+    breakLabels.pop();
+    continueLabels.pop();
     loopDepth--;
+    return translate.WhileStm(test, body, cont, done);
   }
 
-  void transStm(Absyn.DoWhileStatement s) {
+  Exp transStm(Absyn.DoWhileStatement s) {
+    Label cont = new Label(), done = new Label();
     loopDepth++;
-    transStm(s.body);
+    breakLabels.push(done);
+    continueLabels.push(cont);
+    Exp body = transStm(s.body);
+    breakLabels.pop();
+    continueLabels.pop();
     loopDepth--;
-    checkTest(s.test, s.pos, "do while");
+    Exp test = checkTest(s.test, s.pos, "do while");
+    return translate.DoWhileStm(body, test, cont, done);
   }
 
   // all three parts of a for are optional
-  void transStm(Absyn.ForStatement s) {
-    transExp(s.init);
+  Exp transStm(Absyn.ForStatement s) {
+    Exp init = s.init == null ? null : transExp(s.init).exp;
+    Exp test = null;
     if (s.test != null)
-      checkTest(s.test, s.pos, "for");
-    transExp(s.incr);
+      test = checkTest(s.test, s.pos, "for");
+    Exp incr = s.incr == null ? null : transExp(s.incr).exp;
+    Label cont = new Label(), done = new Label();
     loopDepth++;
-    transStm(s.body);
+    breakLabels.push(done);
+    continueLabels.push(cont);
+    Exp body = transStm(s.body);
+    breakLabels.pop();
+    continueLabels.pop();
     loopDepth--;
+    return translate.ForStm(init, test, incr, body, cont, done);
   }
 
   // the returned value must match the return type of the function we are in
-  void transStm(Absyn.ReturnStatement s) {
+  Exp transStm(Absyn.ReturnStatement s) {
     boolean isVoid = returnType.actual() instanceof Types.VOID;
     if (s.exp == null) {
       if (!isVoid)
         error(s.pos, "return needs a value in a non-void function");
-      return;
+      return translate.ReturnStm(null, returnLabel);
     }
     ExpTy et = transExp(s.exp);
     if (isVoid && !(et.ty.actual() instanceof Types.VOID))
       error(s.pos, "void function cannot return a value");
     else if (!et.ty.coerceTo(returnType))
       error(s.exp.pos, "returned value does not match the function's return type");
+    if (isVoid)
+      return translate.Seq(translate.ExpStm(et.exp),
+                           translate.ReturnStm(null, returnLabel));
+    return translate.ReturnStm(code(et), returnLabel);
   }
 
-  void transStm(Absyn.BreakStatement s) {
-    if (loopDepth == 0)
+  Exp transStm(Absyn.BreakStatement s) {
+    if (loopDepth == 0) {
       error(s.pos, "break outside of a loop");
+      return translate.NoOp();
+    }
+    return translate.Jump(breakLabels.peek());
   }
 
-  void transStm(Absyn.ContinueStatement s) {
-    if (loopDepth == 0)
+  Exp transStm(Absyn.ContinueStatement s) {
+    if (loopDepth == 0) {
       error(s.pos, "continue outside of a loop");
+      return translate.NoOp();
+    }
+    return translate.Jump(continueLabels.peek());
   }
 
   // checked at the end of the function, since the label may come later
-  void transStm(Absyn.GotoStatement s) {
+  Exp transStm(Absyn.GotoStatement s) {
     gotos.add(s);
+    return translate.Jump(codeLabel(s.label));
   }
 
-  void transStm(Absyn.LabeledStatement s) {
+  Exp transStm(Absyn.LabeledStatement s) {
     if (!labels.add(s.label))
       error(s.pos, "duplicate label " + s.label);
-    transStm(s.statement);
+    return translate.LabeledStm(codeLabel(s.label), transStm(s.statement));
   }
 
+  // returns the code to run for the declaration (initializers), or null
   Exp transDec(Absyn.Dec d) {
     if (d == null) return null;
 
@@ -699,24 +983,33 @@ public class Semant {
     Type resullts = transTy(d.type);
     FunEntry entry = new FunEntry(formals, resullts);
     entry.varargs = hasEllipsis(d.params);
+    // a prototype that comes after the definition keeps the definition's label
+    Object old = env.venv.get(d.name);
+    if (old instanceof FunEntry)
+      entry.level = ((FunEntry) old).level;
     env.venv.put(d.name, entry);
     return null;
   }
 
   Exp transDec(Absyn.FunDec d) {
-    // taken from earlier function prototype handling
-    Types.RECORD formals = transParams(d.params);
-    Type results = transTy(d.type);
-    FunEntry entry = new FunEntry(formals, results);
-    entry.varargs = hasEllipsis(d.params);
+    // taken from earlier function prototype handling. Top-level functions
+    // already got their entry and level in pass 2 of transProg.
+    FunEntry entry = d.entry;
+    if (entry == null || entry.level == null) {
+      entry = new FunEntry(transParams(d.params), transTy(d.type));
+      entry.varargs = hasEllipsis(d.params);
+      if (root != null)
+        entry.level = new Translate.Level(root, d.name, escapes(d.params));
+    }
+    Types.RECORD formals = entry.formals;
+    Type results = entry.result;
     env.venv.put(d.name, entry);
 
-    // new level for this function, built from which parameters escape
+    // the function's own level, built from which parameters escape
     Translate.Level savedLevel = level;
     Translate.AccessList access = null;
-    if (root != null) {
-      level = new Translate.Level(root, d.name, escapes(d.params));
-      entry.level = level;
+    if (entry.level != null) {
+      level = entry.level;
       access = level.formals;
     }
     d.entry = entry;
@@ -726,27 +1019,40 @@ public class Semant {
 
     // each parameter gets the access the frame allocated for it
     for (Types.RECORD f = formals; f != null; f = f.tail) {
-      env.venv.put(f.fieldName, new VarEntry(access == null ? null : access.head, f.fieldType));
+      Type t = f.fieldType;
+      // an array parameter is really a pointer to the caller's array
+      if (t.actual() instanceof Types.ARRAY)
+        t = new Types.POINTER(((Types.ARRAY) t.actual()).element);
+      VarEntry v = new VarEntry(access == null ? null : access.head, t);
+      v.isParam = true;
+      env.venv.put(f.fieldName, v);
       if (access != null) access = access.tail;
     }
 
     Type saved = returnType;
     returnType = results;
-
-    for (Absyn.DecList l = d.body.decs; l != null; l = l.tail) {
-      transDec(l.head);
-    }
+    Label savedReturn = returnLabel;
+    returnLabel = new Label();
 
     // each function has its own labels, and starts outside of any loop
     java.util.HashSet<Symbol.Symbol> savedLabels = labels;
     java.util.ArrayList<Absyn.GotoStatement> savedGotos = gotos;
+    java.util.HashMap<Symbol.Symbol, Label> savedCodeLabels = codeLabels;
     int savedDepth = loopDepth;
+    int savedRegisters = registerVariables;
+    registerVariables = 0;
     labels = new java.util.HashSet<Symbol.Symbol>();
     gotos = new java.util.ArrayList<Absyn.GotoStatement>();
+    codeLabels = new java.util.HashMap<Symbol.Symbol, Label>();
     loopDepth = 0;
 
+    Exp body = translate.NoOp();
+    for (Absyn.DecList l = d.body.decs; l != null; l = l.tail) {
+      body = translate.Seq(body, transDec(l.head));
+    }
+
     for (Absyn.StatementList l = d.body.stms; l != null; l = l.tail) {
-      transStm(l.head);
+      body = translate.Seq(body, transStm(l.head));
     }
 
     // a goto can jump forward, so labels are checked once the whole body is done
@@ -754,10 +1060,16 @@ public class Semant {
       if (!labels.contains(g.label))
         error(g.pos, "undefined label " + g.label);
 
+    if (level != null && level != savedLevel)
+      translate.procEntryExit(level, body, returnLabel);
+
     labels = savedLabels;
     gotos = savedGotos;
+    codeLabels = savedCodeLabels;
     loopDepth = savedDepth;
+    registerVariables = savedRegisters;
     returnType = saved;
+    returnLabel = savedReturn;
     level = savedLevel;
 
     env.venv.endScope();
@@ -768,14 +1080,23 @@ public class Semant {
 
   // i originally missed the need for a enum handling method, and this was caught with ai assistance
   Exp transDec(Absyn.EnumDec d) {
+    // enumerators count up from 0, or from the last explicit value
+    int next = 0;
     for (Absyn.EnumeratorList l = d.list; l != null; l = l.tail) {
       if (l.head.value != null) {
         ExpTy et = transExp(l.head.value);
         if (!et.ty.isNumber()) {
           error(l.head.pos, "enum value for " + l.head.name + " must be a number");
         }
+        Integer v = constValue(l.head.value);
+        if (v == null)
+          error(l.head.pos, "enum value for " + l.head.name + " must be a constant");
+        else
+          next = v;
       }
-      env.venv.put(l.head.name, new VarEntry(INT));
+      VarEntry entry = new VarEntry(INT);
+      entry.constant = next++;
+      env.venv.put(l.head.name, entry);
     }
     return null;
   }
@@ -797,71 +1118,115 @@ public class Semant {
     return null;
   }
 
-  Type checkInit(Type expected, Absyn.Initializer init) {
+  // An array declared without a size gets its size from its initializer,
+  // e.g. var int[] x = {1, 2, 3}; is an int[3]. This is done before the
+  // variable is allocated, so that enough space is reserved.
+  Type inferSize(Type expected, Absyn.Initializer init) {
     Type t = expected.actual();
+    if (!(t instanceof Types.ARRAY) || !(init instanceof Absyn.ListInit))
+      return expected;
+    Types.ARRAY a = (Types.ARRAY) t;
+    Type elem = a.element;
+    int count = 0;
+    for (Absyn.InitializerList l = ((Absyn.ListInit) init).list; l != null; l = l.tail) {
+      Type e = inferSize(a.element, l.head);
+      if (e.actual() instanceof Types.ARRAY && elem.actual() instanceof Types.ARRAY
+          && ((Types.ARRAY) e.actual()).size > ((Types.ARRAY) elem.actual()).size)
+        elem = e;
+      count++;
+    }
+    if (a.size != -1 && elem == a.element)
+      return expected;
+    return new Types.ARRAY(elem, a.size == -1 ? count : a.size);
+  }
+
+  // Type checks an initializer and returns the code that stores it.
+  //   expected: the type being initialized
+  //   target:   where to store it -- the address for an array or struct,
+  //             the l-value for anything else
+  //   layout:   the same type with array sizes filled in by inferSize,
+  //             used to find where each element goes
+  Exp checkInit(Type expected, Absyn.Initializer init, Exp target, Type layout) {
+    Type t = expected.actual();
+    Type lay = layout.actual();
 
     // the next three blocks were done using ai assistance explicitly
     if (t instanceof Types.ARRAY) {
       Types.ARRAY a = (Types.ARRAY) t;
       if (!(init instanceof Absyn.ListInit)) {
         error(init.pos, "array must be initialized with a list");
-        return expected;
+        return translate.NoOp();
       }
-      Type elem = a.element;
+      Type elemLayout = lay instanceof Types.ARRAY ? ((Types.ARRAY) lay).element : a.element;
+      Exp code = translate.NoOp();
       int count = 0;
       for (Absyn.InitializerList l = ((Absyn.ListInit) init).list; l != null; l = l.tail) {
-        elem = checkInit(elem, l.head);  
+        Exp elemTarget = translate.SubscriptExp(target, translate.IntExp(count),
+                                                bytes(elemLayout), memSize(elemLayout),
+                                                isAggregate(elemLayout));
+        code = translate.Seq(code, checkInit(a.element, l.head, elemTarget, elemLayout));
         count++;
       }
       if (a.size != -1 && count != a.size)
         error(init.pos, "array initializer has " + count + " elements, expected " + a.size);
-      if (a.size != -1 && elem == a.element)
-        return expected;                 
-      return new Types.ARRAY(elem, a.size == -1 ? count : a.size);
+      return code;
     }
 
     if (t instanceof Types.STRUCT && !((Types.STRUCT) t).isUnion && init instanceof Absyn.ListInit) {
-      Types.RECORD f = ((Types.STRUCT) t).fields;
+      Types.STRUCT st = (Types.STRUCT) t;
+      Types.RECORD f = st.fields;
       Absyn.InitializerList l = ((Absyn.ListInit) init).list;
+      Exp code = translate.NoOp();
       while (f != null && l != null) {
-        checkInit(f.fieldType, l.head);
+        Exp member = translate.MemberExp(target, fieldOffset(st, f.fieldName),
+                                         memSize(f.fieldType), isAggregate(f.fieldType));
+        code = translate.Seq(code, checkInit(f.fieldType, l.head, member, f.fieldType));
         f = f.tail;
         l = l.tail;
       }
       if (f != null || l != null)
         error(init.pos, "struct initializer does not match the number of members");
-      return expected;
+      return code;
     }
 
     if (t instanceof Types.STRUCT && ((Types.STRUCT) t).isUnion && init instanceof Absyn.ExpInit) {
       ExpTy et = transExp(((Absyn.ExpInit) init).exp);
+      // the value is stored at the start of the union
+      Exp store;
+      if (et.ty.actual() instanceof Types.STRUCT)
+        store = translate.ExpStm(translate.StructCopy(target, code(et), words(et.ty)));
+      else
+        store = translate.Init(translate.MemberExp(target, 0, memSize(et.ty), false), code(et));
       if (et.ty.coerceTo(expected))
-        return expected;
+        return store;
       for (Types.RECORD f = ((Types.STRUCT) t).fields; f != null; f = f.tail)
         if (et.ty.coerceTo(f.fieldType))
-          return expected;
+          return store;
       error(init.pos, "value does not match any union member");
-      return expected;
+      return store;
     }
 
     // a single value may be wrapped in braces: var int x = {1};  (not for unions)
     if (init instanceof Absyn.ListInit && !(t instanceof Types.STRUCT)) {
       Absyn.InitializerList l = ((Absyn.ListInit) init).list;
       if (l != null && l.tail == null)
-        return checkInit(expected, l.head);
+        return checkInit(expected, l.head, target, layout);
     }
 
     if (init instanceof Absyn.ListInit) {
       error(init.pos, "list initializer not supported for this type"); // used the autocorrect for msg
-      return expected;
-    } 
+      return translate.NoOp();
+    }
 
     ExpTy et = transExp(((Absyn.ExpInit) init).exp);
 
     if (!et.ty.coerceTo(expected)) {
       error(init.pos, "initializer type does not match expected type"); // used the autocorrect for msg
     }
-    return expected;
+    // a struct initialized from another struct is copied
+    if (t instanceof Types.STRUCT)
+      return translate.ExpStm(translate.StructCopy(target, code(et), words(expected)));
+    return translate.Init(target, code(et));
   }
 
   Exp transDec(Absyn.VarDec d) {
@@ -871,8 +1236,9 @@ public class Semant {
       error(d.pos, "variable " + d.name + " cannot be void");
     }
 
+    Type declared = type;
     if (d.init != null) {
-      type = checkInit(type, d.init);
+      type = inferSize(type, d.init);
     }
     // arrays, structs and unions do not fit in a register, and globals
     // always live in memory
@@ -880,9 +1246,17 @@ public class Semant {
       d.escape = true;
 
     // allocate the variable before making its entry
-    VarEntry entry = new VarEntry(alloc(d.escape, type), type);
+    VarEntry entry = new VarEntry(alloc(d.escape, type, d.name), type);
     d.entry = entry;
+
+    // the initializer is checked before the name is visible, as in C
+    Exp code = null;
+    if (d.init != null) {
+      Exp target = entry.access == null ? translate.Error()
+        : translate.SimpleVar(entry.access, memSize(type), isAggregate(type));
+      code = checkInit(declared, d.init, target, type);
+    }
     env.venv.put(d.name, entry);
-    return null;
-  } 
+    return code;
+  }
 }

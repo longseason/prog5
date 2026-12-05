@@ -4,3 +4,10 @@ Parse/Grm.java
 Parse/Grm.out
 Parse/Grm.err
 Parse/sym.java
+# compiler output (test.s, test.debug) and test-run output
+tests/*.s
+tests/run/*.s
+!tests/runtime.s
+*.debug
+tests/*.out
+tests/run/*.out

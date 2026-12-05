@@ -89,6 +89,7 @@ public class Print {
 	case BINOP.RSHIFT: say("RSHIFT"); break;
 	case BINOP.ARSHIFT: say("ARSHIFT"); break;
 	case BINOP.XOR: say("XOR"); break;
+	case BINOP.MOD: say("MOD"); break;
 	default:
          throw new Error("Print.prExp.BINOP");
        }
@@ -98,7 +99,7 @@ public class Print {
 
   void prExp(MEM e, int d) {
      indent(d);
-	sayln("MEM("); prExp(e.exp,d+1); say(")");
+	sayln(e.size == 1 ? "MEM.b(" : "MEM("); prExp(e.exp,d+1); say(")");
   }
 
   void prExp(TEMP e, int d) {

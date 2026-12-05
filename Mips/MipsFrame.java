@@ -11,27 +11,18 @@ import Temp.TempList;
 
 public class MipsFrame extends Frame {
 
-  // MIPS opcodes are not legal labels in SPIM, so a C function with one of
-  // these names gets a prefix (the same reason the Tiger runtime calls its
-  // "not" function "_not")
-  private static final java.util.HashSet<String> opcodes =
-    new java.util.HashSet<String>(java.util.Arrays.asList(new String[] {
-      "abs", "add", "addi", "addiu", "addu", "and", "andi", "b", "beq",
-      "bge", "bgt", "ble", "blt", "bne", "break", "div", "divu", "j", "jal",
-      "jalr", "jr", "la", "lb", "lbu", "lh", "lhu", "li", "lui", "lw",
-      "mfhi", "mflo", "move", "mul", "mulo", "mult", "multu", "neg", "nop",
-      "nor", "not", "or", "ori", "rem", "remu", "rol", "ror", "sb", "seq",
-      "sge", "sgt", "sh", "sle", "sll", "slt", "sne", "sra", "srl", "sub",
-      "subu", "sw", "syscall", "xor", "xori"}));
-
+  // Every C function gets the prefix C_ on its label. exceptions.s already
+  // defines labels like main, and MIPS opcodes (add, move, ...) are not legal
+  // labels in SPIM, so a C function can't use its own name as its label.
+  // tigermain keeps its name because exceptions.s calls it.
   public Frame newFrame(Symbol name, Util.BoolList formals) {
     Label label;
     if (name == null)
       label = new Label();
-    else if (opcodes.contains(name.toString()))
-      label = new Label("C_" + name);
-    else
+    else if (name.toString().equals("tigermain"))
       label = new Label(name);
+    else
+      label = new Label("C_" + name);
     return new MipsFrame(label, formals);
   }
 

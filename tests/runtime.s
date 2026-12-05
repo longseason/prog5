@@ -8,6 +8,7 @@
 
 	.text
 	.globl __start
+	.globl main
 	.globl _print
 	.globl _printi
 	.globl _printc
@@ -19,9 +20,14 @@
 	.globl _exit
 	.globl _malloc
 __start:
-	jal tigermain
+	jal main
 	li $v0 10		# exit
 	syscall
+
+# exceptions.s has its own main, so the compiler can't use main as the label
+# of the C main function (it uses C_main). tigermain calls C_main.
+main:
+	j tigermain
 
 # void print(char *s): print a null-terminated string
 _print:
